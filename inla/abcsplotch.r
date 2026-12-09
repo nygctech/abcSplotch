@@ -5,6 +5,7 @@ library(argparse)
 source("design.r")
 source("summary.r")
 source("sampling.r")
+source("initialize_hyperparameters.r")
 
 script_start_time <- Sys.time()
 
@@ -88,6 +89,50 @@ if (compositional) {
     E = rdat$E
 }
 
+# Derive spot-level labeling for each covariate group
+if ("N_level_3" %in% names(rdat) && rdat$N_level_3 > 0) {
+    level_3 = rep(rdat$tissue_mapping, times = rdat$N_spots)
+    level_2 = rdat$level_3_mapping[level_3]
+    level_1 = rdat$level_2_mapping[level_2]
+} else if ("N_level_2" %in% names(rdat) && rdat$N_level_2 > 0) {
+    level_2 = rep(rdat$tissue_mapping, times = rdat$N_spots)
+    level_1 = rdat$level_2_mapping[level_2]
+} else {
+    stopifnot("N_level_1" %in% names(rdat))
+    stopifnot(rdat$N_level_1 > 0)
+    level_1 = rep(rdat$tissue_mapping, times = rdat$N_spots)
+}
+
+################ HYPERPARAMETER INITIALIZATION ################
+
+nb_init_method <- Sys.getenv(
+    "ABCS_NB_INIT",
+    unset = "none"
+)
+
+nb_init_grouping <- Sys.getenv(
+    "ABCS_NB_GROUPING",
+    unset = "tissue_celltype"
+)
+
+hyper_init <- NULL
+
+if (nb_init_method != "none") {
+
+    hyper_init <- initialize_hyperparameters(
+        rdat = rdat,
+        nb_method = nb_init_method,
+        nb_grouping = nb_init_grouping,
+        verbose = TRUE
+    )
+
+    # Reclaim temporary initialization vectors before
+    # constructing the large INLA design matrices.
+    invisible(gc())
+}
+
+########################### CONSTRUCT ADJACENCY MATRIX ###########################
+
 # Create sparse adjacency matrix
 if (spatial) {
     # Map cells to modeled spatial regions, if desired
@@ -126,20 +171,6 @@ if (spatial) {
     # Ensure no self edges (optional safety)
     Matrix::diag(W_sparse) <- 0
     W_sparse <- Matrix::drop0(W_sparse)
-}
-
-# Derive spot-level labeling for each covariate group
-if ("N_level_3" %in% names(rdat) && rdat$N_level_3 > 0) {
-    level_3 = rep(rdat$tissue_mapping, times = rdat$N_spots)
-    level_2 = rdat$level_3_mapping[level_3]
-    level_1 = rdat$level_2_mapping[level_2]
-} else if ("N_level_2" %in% names(rdat) && rdat$N_level_2 > 0) {
-    level_2 = rep(rdat$tissue_mapping, times = rdat$N_spots)
-    level_1 = rdat$level_2_mapping[level_2]
-} else {
-    stopifnot("N_level_1" %in% names(rdat))
-    stopifnot(rdat$N_level_1 > 0)
-    level_1 = rep(rdat$tissue_mapping, times = rdat$N_spots)
 }
 
 ########################### CONSTRUCT DESIGN MATRIX ###########################
@@ -203,8 +234,10 @@ for (l in seq_along(beta_designs)) {
 }
 
 # Observation-level iid component.
-effects$sample_id <- seq_len(N)
-A$sample_id <- 1
+if (!regional) {
+    effects$sample_id <- seq_len(N)
+    A$sample_id <- 1
+}
 
 # Optional spatial component.
 if (spatial) {
@@ -315,7 +348,7 @@ hyper_bym2 <- list(
   )
 )
 
-########################### BUILD & RUN MODEL ###########################
+########################### BUILD MODEL ###########################
 
 # Formula: no intercept; offset passed later to fit; beta is a latent coefficient vector
 if (beta_priors) {
@@ -394,14 +427,27 @@ effective_beta_def <- make_effective_beta_lincombs(
 effective_beta_lincombs <- effective_beta_def$lincombs
 effective_beta_metadata <- effective_beta_def$metadata
 
+# Allow passing of threading configuration to INLA via:
+#   THREADS = "4:4" (or generally NPROC:NTHREAD)
+#   export APPTAINERENV_INLA_NUM_THREADS="${THREADS}"
+num_threads = Sys.getenv(
+    "INLA_NUM_THREADS",
+    unset = "1:16"
+)   
+
+# Inference specification
 fit_args = list(
     formula = fml,
     family = "nbinomial",
     data = inla.stack.data(stk),
     control.predictor = list(A = inla.stack.A(stk), compute = TRUE),
-    control.compute = list(dic = TRUE, waic = TRUE, cpo = TRUE, config = TRUE),
-    offset = log_size_factors
+    control.compute = list(dic = FALSE, waic = FALSE, cpo = FALSE, config = draw_samples, return.marginals.predictor = FALSE),
+    offset = log_size_factors,
+    num.threads = num_threads,
+    verbose = TRUE,
+    safe = FALSE  # for stress-testing -- don't attempt retries while we sort out best compute config
 )
+
 # Only add when multiple hierarchical levels exist (lincombs tell model to track/output marginals over low-level betas)
 if (length(effective_beta_lincombs) > 0L) {
     fit_args$lincomb <- effective_beta_lincombs
@@ -409,6 +455,32 @@ if (length(effective_beta_lincombs) > 0L) {
 if (beta_priors) { 
     fit_args$offset = log_size_factors + beta_prior_offset
 }
+
+################ APPLY HYPERPARAMETER INITIALIZATION ################
+
+explicit_init <- initialize_from_theta()
+
+if (!is.null(explicit_init)) {
+
+    # Explicit initialization takes precedence.
+    fit_args$control.mode <- modifyList(
+        if (is.null(fit_args$control.mode)) {
+            list()
+        } else {
+            fit_args$control.mode
+        },
+        explicit_init
+    )
+
+} else if (!is.null(hyper_init)) {
+
+    # Empirical NB initialization.
+    fit_args$control.family$hyper$theta$initial <-
+        hyper_init$nb$log_size
+}
+
+################ PERFORM FITTING ################
+
 fit = do.call(INLA::inla, fit_args)
 
 # Quick check of level-1 beta terms
@@ -419,6 +491,7 @@ stopifnot(nrow(beta_l1_summary) == ncol(beta_designs[[1]]$X))
 
 print(beta_l1_summary[seq_len(min(10, nrow(beta_l1_summary))), ])
 print(fit$summary.hyperpar)
+print(fit$cpu.used)
 
 ########################### SAMPLE JOINT POSTERIOR ###########################
 
@@ -533,14 +606,9 @@ effective_beta$marginals <- lapply(
 res <- list(
     control = list(
         predictor = list(
-            compute = TRUE
+            compute = fit_args$control.predictor$compute
         ),
-        compute = list(
-            dic = TRUE,
-            waic = TRUE,
-            cpo = TRUE,
-            config = TRUE
-        )
+        compute = fit_args$control.compute
     ),
 
     hierarchy = list(
@@ -576,6 +644,9 @@ res <- list(
     ),
 
     hyper_summary = fit$summary.hyperpar,
+    hyper_initialization = hyper_init,
+    hyper_mode_internal = fit$mode$theta,
+    hyper_initialization_explicit = explicit_init,
 
     log_lambda = list(
         mean = fit$summary.linear.predictor$mean[idx_est],
