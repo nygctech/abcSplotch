@@ -320,32 +320,49 @@ initialize_hyperparameters <- function(
 
 initialize_from_theta <- function(
     env_var = "ABCS_INIT_THETA",
-    verbose = TRUE
+    verbose = TRUE,
+    fixed_env_var = "ABCS_FIX_THETA"
 ) {
     theta_str <- trimws(Sys.getenv(env_var, unset = ""))
 
+    fixed_str <- tolower(trimws(
+        Sys.getenv(fixed_env_var, unset = "false")
+    ))
+
+    if (!fixed_str %in% c("true", "false")) {
+        stop(fixed_env_var, " must be 'true' or 'false'")
+    }
+
+    fixed <- identical(fixed_str, "true")
+
     if (!nzchar(theta_str)) {
+        if (fixed) {
+            stop(fixed_env_var, " requires ", env_var)
+        }
+
         return(NULL)
     }
 
-    theta <- as.numeric(
+    theta <- suppressWarnings(as.numeric(
         strsplit(theta_str, ",", fixed = TRUE)[[1]]
-    )
+    ))
 
     if (length(theta) == 0L || any(!is.finite(theta))) {
         stop("Invalid hyperparameter vector in ", env_var)
     }
 
     if (verbose) {
-        cat("\nExplicit hyperparameter initialization:\n")
+        cat("\nExplicit hyperparameter configuration:\n")
         cat("  Source:", env_var, "\n")
         cat("  Number of hyperparameters:", length(theta), "\n")
         cat("  Internal theta:", theta, "\n")
-        cat("  Restart optimization: TRUE\n\n")
+        cat("  Fixed:", fixed, "\n")
+        cat("  Restart optimization:", !fixed, "\n\n")
     }
 
     return(list(
         theta = theta,
-        restart = TRUE
+        restart = !fixed,
+        fixed = fixed
     ))
 }

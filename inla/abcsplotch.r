@@ -45,6 +45,17 @@ parser$add_argument(
   help = "If provided, fixes BYM2 regional precision to this value (default: log(200))"
 )
 
+parser$add_argument(
+    "--regional-phi",
+    type = "double",
+    default = NULL,
+    help = paste(
+        "If provided, fixes the BYM2 mixing parameter phi",
+        "to this value (0 < phi < 1).",
+        "Otherwise, phi is estimated as a free hyperparameter."
+    )
+)
+
 # Parse arguments
 args <- parser$parse_args()
 
@@ -53,6 +64,15 @@ input_path <- args$input_rdat_path
 output_root <- args$output_directory
 draw_samples <- args$draw_samples
 regional_precision <- args$regional_precision
+regional_phi <- args$regional_phi
+
+if (!is.null(regional_phi)) {
+    if (!is.finite(regional_phi) ||
+        regional_phi <= 0 ||
+        regional_phi >= 1) {
+        stop("--regional-phi must be strictly between 0 and 1")
+    }
+}
 
 # Assumes pattern like: inputs/0/data_1.R
 base_name <- basename(input_path)
@@ -83,6 +103,9 @@ stopifnot(length(y) == N)
 compositional = ("N_celltypes" %in% names(rdat))
 spatial = (rdat$car > 0)
 regional = ("region_list" %in% names(rdat))
+if (!is.null(regional_phi) && !(spatial && regional)) {
+    stop("--regional-phi requires a regional spatial model")
+}
 
 if (compositional) {
     K = rdat$N_celltypes
@@ -335,18 +358,49 @@ hyper_besag = list(
 )
 
 # LCAR+iid - for region-level cases
+# Regional BYM2 hyperparameters
 hyper_bym2 <- list(
-  # precision
-  theta1 = list(
-    initial = regional_precision,
-    fixed = TRUE
-  ),
-  # phi (0=intraregion iid, 1=fully spatial)
-  theta2 = list(
-    prior = "pc",
-    param = c(0.5, 0.8)
-  )
+    # Regional precision (internal log scale)
+    theta1 = list(
+        initial = regional_precision,
+        fixed = TRUE
+    ),
+
+    # Spatial mixing parameter
+    theta2 = if (is.null(regional_phi)) {
+
+        # Estimate phi using the existing PC prior
+        list(
+            prior = "pc",
+            param = c(0.5, 0.8),
+            fixed = FALSE
+        )
+
+    } else {
+
+        # Fix phi to the user-specified value
+        list(
+            initial = qlogis(regional_phi),
+            fixed = TRUE
+        )
+    }
 )
+
+if (spatial && regional) {
+    cat("\nBYM2 hyperparameter configuration:\n")
+    cat("  Regional precision:", exp(regional_precision), "\n")
+    cat("  Regional precision fixed: TRUE\n")
+
+    if (is.null(regional_phi)) {
+        cat("  Regional phi: estimated\n")
+    } else {
+        cat("  Regional phi:", regional_phi, "\n")
+        cat("  Regional phi (internal):", qlogis(regional_phi), "\n")
+        cat("  Regional phi fixed: TRUE\n")
+    }
+
+    cat("\n")
+}
 
 ########################### BUILD MODEL ###########################
 
@@ -471,6 +525,13 @@ if (!is.null(explicit_init)) {
         },
         explicit_init
     )
+
+    if (!is.null(regional_phi)) {
+        stop(paste(
+            "Explicit theta initialization cannot currently be",
+            "combined with --regional-phi."
+        ))
+    }
 
 } else if (!is.null(hyper_init)) {
 
@@ -647,6 +708,26 @@ res <- list(
     hyper_initialization = hyper_init,
     hyper_mode_internal = fit$mode$theta,
     hyper_initialization_explicit = explicit_init,
+    regional_hyperparameters = if (spatial && regional) {
+        list(
+            precision = exp(regional_precision),
+            precision_fixed = TRUE,
+            phi = regional_phi,
+            phi_fixed = (
+                !is.null(regional_phi) ||
+                isTRUE(explicit_init$fixed)
+            ),
+            phi_source = if (!is.null(regional_phi)) {
+                "command_line"
+            } else if (isTRUE(explicit_init$fixed)) {
+                "explicit_theta"
+            } else {
+                "estimated"
+            }
+        )
+    } else {
+        NULL
+    },
 
     log_lambda = list(
         mean = fit$summary.linear.predictor$mean[idx_est],
