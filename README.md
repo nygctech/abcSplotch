@@ -221,6 +221,148 @@ apptainer exec \
     --regional-precision=6
 ```
 
+---
+
+### Regional BYM2 hyperparameter estimation: `estimate_regional_phi_cached.R`
+
+For large cell-level datasets, abcSplotch supports a two-stage approach to estimating the regional BYM2 mixing parameter (`phi`). This parameter controls the relative contribution of structured and unstructured regional spatial effects.
+
+`estimate_regional_phi_cached.R` aggregates exposure-adjusted residuals across cells in each region and fits a reduced Gaussian BYM2 model to estimate gene-specific values of `phi`, using a fixed regional precision. A graph-specific penalized complexity (PC) prior is constructed once and cached for reuse across genes.
+
+The estimated value of `phi` can subsequently be fixed in the full abcSplotch model using `--regional-phi`, while the remaining free hyperparameters are estimated as usual. This reduces the dimension of the hyperparameter optimization problem without subsetting the cells used for full model inference.
+
+**Note:** This is an approximate, two-stage empirical Bayes procedure. Uncertainty in the estimated `phi` is not propagated through the subsequent full model fit. Currently supported for non-compositional inputs with regional spatial modeling enabled.
+
+#### Usage
+
+```bash
+apptainer exec \
+    <apptainer_image> \
+    Rscript abcSplotch/inla/estimate_regional_phi_cached.R \
+    --input-dir <input_dir> \
+    --output-dir <output_dir> \
+    --gene-panel <gene_panel.csv> \
+    --action <setup|fit|aggregate> \
+    [--prior-cache <prior_cache.rds>] \
+    [--reference-dir <reference_dir>] \
+    [--precision 200] \
+    [--threads 1:1] \
+    [--mode fixed|all|stats] \
+    [--min-expected 0] \
+    [--shard-index 1] \
+    [--shard-count 1] \
+    [--safe] \
+    [--verbose] \
+    [--fallback-phi 0.99]
+```
+
+#### Arguments
+
+| Argument | Description |
+|----------|-------------|
+| `--input-dir` | Directory containing abcSplotch-generated R-dump inputs, organized as `[GID//100]/data_[GID].R`. |
+| `--output-dir` | Directory in which to store the estimator configuration, per-gene results and aggregated outputs. |
+| `--gene-panel` | CSV containing a column named `gid` with unique, positive, 1-indexed gene IDs corresponding to the input R-dump files. |
+| `--action` | `setup`: construct/validate the cached prior and initialize the run; `fit` (default): estimate phi for the assigned genes; `aggregate`: combine and validate results for the complete panel. |
+| `--prior-cache` | Path to the cached graph-specific PC prior (default: `output_dir/bym2_phi_prior.rds`). The same cache can be reused across runs if graph, INLA version and prior settings match. |
+| `--reference-dir` | Optional directory containing unrestricted abcSplotch results, from which reference phi estimates are extracted for validation. Not required for production inference. |
+| `--precision` | Fixed regional BYM2 precision on the **natural scale** (default: 200). Unlike `abcsplotch.r --regional-precision`, this argument does not take log precision. |
+| `--threads` | INLA threading configuration (default: `1:1`). |
+| `--mode` | `fixed` (default): estimate phi with regional precision fixed; `all`: additionally fit a model with free regional precision; `stats`: compute regional residual diagnostics only. |
+| `--min-expected` | Minimum expected count per informative region in the reduced model (default: 0). Regions with invalid residuals or observation variances are excluded from its likelihood. |
+| `--shard-index` | 1-indexed worker index for parallel fitting (default: 1; fit action only). |
+| `--shard-count` | Total number of disjoint gene shards (default: 1; fit action only). |
+| `--safe` | Enable INLA automatic recovery attempts (disabled by default). |
+| `--verbose` | Print detailed INLA output. |
+| `--fallback-phi` | Optional natural-scale phi value strictly between 0 and 1 to use for failed fixed-precision fits during aggregation. Missing results and input-preparation failures do not receive a fallback. |
+
+#### Examples
+
+Prepare a CSV containing the gene indices to be processed (e.g., `gene_panel.csv`):
+
+```csv
+gid
+1
+10
+105
+```
+
+Run setup once, fit all selected genes, and aggregate the results. The following examples assume execution from the parent directory of the cloned `abcSplotch` repository:
+
+```bash
+CONTAINER=abcsplotch-rinla.sif
+SCRIPT=abcSplotch/inla/estimate_regional_phi_cached.R
+
+COMMON_ARGS=(
+    --input-dir input_dir
+    --output-dir phi_output_dir
+    --gene-panel gene_panel.csv
+    --precision 200
+    --threads 1:1
+    --mode fixed
+)
+
+# Construct and cache the PC prior
+apptainer exec "$CONTAINER" Rscript "$SCRIPT" \
+    "${COMMON_ARGS[@]}" --action setup
+
+# Estimate phi for each gene
+apptainer exec "$CONTAINER" Rscript "$SCRIPT" \
+    "${COMMON_ARGS[@]}" --action fit
+
+# Combine results and generate a production manifest
+apptainer exec "$CONTAINER" Rscript "$SCRIPT" \
+    "${COMMON_ARGS[@]}" --action aggregate
+```
+
+The three actions must use consistent dataset, estimator and model settings. Use a new output directory if these settings change. Input files must remain unchanged during the run. Re-running the fit action skips compatible successful results and retries failed or missing fits.
+
+#### Parallel execution
+
+For large gene panels, the fit action can be executed in parallel following a single serial setup action. For example, the following command can be included in a Slurm array script submitted with `--array=1-100`:
+
+```bash
+apptainer exec "$CONTAINER" Rscript "$SCRIPT" \
+    "${COMMON_ARGS[@]}" \
+    --action fit \
+    --shard-index "$SLURM_ARRAY_TASK_ID" \
+    --shard-count 100
+```
+
+Each worker processes a distinct subset of the same gene panel and writes its own per-gene results. Run aggregation once after all workers have finished. Workers with incomplete fits exit with a non-zero status; rerunning a worker skips its successful fits. A worker killed abruptly may leave a lock directory; inspect and remove a stale lock only after verifying that the corresponding process is no longer running.
+
+#### Outputs
+
+| File | Description |
+|------|-------------|
+| `run_config.rds` | Dataset identity, input fingerprints, graph and estimator settings. |
+| `bym2_phi_prior.rds` | Cached graph-specific PC prior, unless a different path was supplied. |
+| `stats_[GID].csv` | Per-gene regional residual and spatial autocorrelation diagnostics. |
+| `phi_[GID]_fixed_precision.csv` | Per-gene phi estimates, approximate uncertainty summaries, timing and failure status (`all` mode also creates free-precision results). |
+| `regional_statistics.csv` | Aggregated regional diagnostics. |
+| `phi_estimates.csv` | Aggregated phi estimation results (fixed/all modes). |
+| `completion_status.csv` | Status of each requested gene and estimation mode. |
+| `phi_manifest_audit.csv` | Complete record of estimated, fallback and unavailable production phi values. |
+| `production_phi.csv` | Final GID-to-phi mapping for full abcSplotch inference, created only when every gene has a usable value in fixed/all modes. |
+
+To explicitly use a fallback value of 0.99 for failed fixed-precision fits, run aggregation with `--fallback-phi 0.99`. The source of each production value is retained in the `phi_source` column.
+
+#### Model execution with estimated phi
+
+Use the natural-scale value from the `phi` column of `production_phi.csv` for the corresponding GID. For example, if the estimated phi for gene 1 were 0.95:
+
+```bash
+apptainer exec \
+    abcsplotch-rinla.sif \
+    Rscript abcSplotch/inla/abcsplotch.r \
+    input_dir/0/data_1.R \
+    output_dir \
+    --regional-phi 0.95 \
+    --regional-precision 5.298317366548036
+```
+
+The example uses the default regional precision of 200 (`log(200)` in `abcsplotch.r`). Use the same regional precision in both stages of inference. If `--regional-phi` is omitted, phi remains a free hyperparameter in the full abcSplotch model.
+
 ## Downstream analysis & visualization
 
 ### Differential expression testing: `compute_contrasts.r`
