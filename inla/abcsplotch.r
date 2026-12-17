@@ -56,6 +56,13 @@ parser$add_argument(
     )
 )
 
+parser$add_argument(
+    "--no-safe",
+    action = "store_true",
+    default = FALSE,
+    help = "Disable INLA automatic recovery following failed fits."
+)
+
 # Parse arguments
 args <- parser$parse_args()
 
@@ -65,6 +72,7 @@ output_root <- args$output_directory
 draw_samples <- args$draw_samples
 regional_precision <- args$regional_precision
 regional_phi <- args$regional_phi
+safe_mode <- !args$no_safe
 
 if (!is.null(regional_phi)) {
     if (!is.finite(regional_phi) ||
@@ -499,7 +507,7 @@ fit_args = list(
     offset = log_size_factors,
     num.threads = num_threads,
     verbose = TRUE,
-    safe = FALSE  # for stress-testing -- don't attempt retries while we sort out best compute config
+    safe = safe_mode
 )
 
 # Only add when multiple hierarchical levels exist (lincombs tell model to track/output marginals over low-level betas)
